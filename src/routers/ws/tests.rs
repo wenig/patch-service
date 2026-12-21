@@ -1,0 +1,256 @@
+//! End-to-end tests: a real server on a random port, driven by a WebSocket test client.
+
+use std::{
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use futures_util::{SinkExt, StreamExt};
+use tempfile::TempDir;
+use tokio::net::TcpStream;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as WsMessage};
+
+use crate::{Args, app};
+
+type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+/// A running server writing into its own temp directory.
+struct TestServer {
+    addr: SocketAddr,
+    out_dir: TempDir,
+}
+
+impl TestServer {
+    async fn start() -> Self {
+        let out_dir = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let args = Args {
+            addr: addr.to_string(),
+            out_dir: out_dir.path().to_path_buf(),
+        };
+        tokio::spawn(async move { axum::serve(listener, app(args)).await.unwrap() });
+        Self { addr, out_dir }
+    }
+
+    async fn connect(&self) -> Client {
+        let (client, _) = connect_async(format!("ws://{}/ws", self.addr))
+            .await
+            .expect("websocket handshake");
+        client
+    }
+
+    fn wav_files(&self) -> Vec<PathBuf> {
+        wav_files(self.out_dir.path())
+    }
+
+    /// Waits until `count` finalized wav files exist and returns their samples, sorted by file name.
+    async fn wait_for_wavs(&self, count: usize) -> Vec<(hound::WavSpec, Vec<i16>)> {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let files = self.wav_files();
+                if files.len() == count {
+                    let read: Option<Vec<_>> = files.iter().map(|p| read_finalized_wav(p)).collect();
+                    if let Some(wavs) = read {
+                        return wavs;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "expected {count} finalized wav file(s) in {:?}, found {:?}",
+                self.out_dir.path(),
+                self.wav_files()
+            )
+        })
+    }
+}
+
+fn wav_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Returns `None` while the writer has not finalized the header yet.
+fn read_finalized_wav(path: &Path) -> Option<(hound::WavSpec, Vec<i16>)> {
+    let mut reader = hound::WavReader::open(path).ok()?;
+    let spec = reader.spec();
+    let data_bytes = std::fs::metadata(path).ok()?.len().saturating_sub(44);
+    // The header length only matches the data on disk after `finalize`.
+    if u64::from(reader.len()) * 2 != data_bytes {
+        return None;
+    }
+    let samples = reader.samples::<i16>().collect::<Result<Vec<_>, _>>().ok()?;
+    Some((spec, samples))
+}
+
+fn pcm(samples: &[i16]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+async fn send_start(client: &mut Client, rate: u32) {
+    let msg = format!(r#"{{"type":"start","rate":{rate}}}"#);
+    client.send(WsMessage::text(msg)).await.unwrap();
+}
+
+async fn send_end(client: &mut Client) {
+    client.send(WsMessage::text(r#"{"type":"end"}"#)).await.unwrap();
+}
+
+async fn send_pcm(client: &mut Client, samples: &[i16]) {
+    client.send(WsMessage::binary(pcm(samples))).await.unwrap();
+}
+
+/// Waits for the server to close the connection.
+async fn expect_server_close(client: &mut Client) {
+    let closed = tokio::time::timeout(TIMEOUT, async {
+        loop {
+            match client.next().await {
+                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
+                Some(Ok(_)) => {}
+            }
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "server did not close the connection");
+}
+
+#[tokio::test]
+async fn records_start_data_end_into_wav() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start(&mut client, 16_000).await;
+    send_pcm(&mut client, &[0, 1, -1, 1000, i16::MAX, i16::MIN]).await;
+    send_end(&mut client).await;
+
+    let wavs = server.wait_for_wavs(1).await;
+    let (spec, samples) = &wavs[0];
+    assert_eq!(spec.sample_rate, 16_000);
+    assert_eq!(spec.channels, 1);
+    assert_eq!(spec.bits_per_sample, 16);
+    assert_eq!(samples, &[0, 1, -1, 1000, i16::MAX, i16::MIN]);
+}
+
+#[tokio::test]
+async fn concatenates_multiple_binary_frames() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start(&mut client, 48_000).await;
+    let mut expected = Vec::new();
+    for chunk in 0..20i16 {
+        let frame: Vec<i16> = (0..160).map(|i| chunk * 160 + i).collect();
+        send_pcm(&mut client, &frame).await;
+        expected.extend(frame);
+    }
+    send_end(&mut client).await;
+
+    let wavs = server.wait_for_wavs(1).await;
+    assert_eq!(wavs[0].0.sample_rate, 48_000);
+    assert_eq!(wavs[0].1, expected);
+}
+
+#[tokio::test]
+async fn drops_trailing_odd_byte_of_a_frame() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start(&mut client, 8_000).await;
+    let mut bytes = pcm(&[5, -5]);
+    bytes.push(0xAB);
+    client.send(WsMessage::binary(bytes)).await.unwrap();
+    send_end(&mut client).await;
+
+    assert_eq!(server.wait_for_wavs(1).await[0].1, vec![5, -5]);
+}
+
+#[tokio::test]
+async fn ignores_audio_before_start() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_pcm(&mut client, &[111, 222]).await;
+    send_start(&mut client, 8_000).await;
+    send_pcm(&mut client, &[3, 4]).await;
+    send_end(&mut client).await;
+
+    assert_eq!(server.wait_for_wavs(1).await[0].1, vec![3, 4]);
+}
+
+#[tokio::test]
+async fn invalid_control_messages_do_not_break_the_session() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    for bad in ["not json", r#"{"type":"pause"}"#, r#"{"type":"start"}"#, r#"{"rate":8000}"#] {
+        client.send(WsMessage::text(bad)).await.unwrap();
+    }
+    send_start(&mut client, 22_050).await;
+    send_pcm(&mut client, &[42]).await;
+    send_end(&mut client).await;
+
+    let wavs = server.wait_for_wavs(1).await;
+    assert_eq!(wavs[0].0.sample_rate, 22_050);
+    assert_eq!(wavs[0].1, vec![42]);
+}
+
+#[tokio::test]
+async fn end_control_closes_the_connection() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_end(&mut client).await;
+
+    expect_server_close(&mut client).await;
+    assert!(server.wav_files().is_empty(), "no recording was started");
+}
+
+#[tokio::test]
+async fn client_close_without_end_still_finalizes_wav() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start(&mut client, 8_000).await;
+    send_pcm(&mut client, &[9, 8, 7]).await;
+    client.close(None).await.unwrap();
+
+    assert_eq!(server.wait_for_wavs(1).await[0].1, vec![9, 8, 7]);
+}
+
+#[tokio::test]
+async fn concurrent_clients_write_separate_files() {
+    let server = TestServer::start().await;
+    let mut a = server.connect().await;
+    let mut b = server.connect().await;
+
+    send_start(&mut a, 8_000).await;
+    tokio::time::sleep(Duration::from_millis(5)).await; // file names are microsecond timestamps
+    send_start(&mut b, 8_000).await;
+    send_pcm(&mut a, &[1, 1]).await;
+    send_pcm(&mut b, &[2, 2, 2]).await;
+    send_end(&mut a).await;
+    send_end(&mut b).await;
+
+    let mut lens: Vec<_> = server.wait_for_wavs(2).await.into_iter().map(|(_, s)| s).collect();
+    lens.sort();
+    assert_eq!(lens, vec![vec![1, 1], vec![2, 2, 2]]);
+}
+
+#[tokio::test]
+async fn unknown_path_rejects_upgrade() {
+    let server = TestServer::start().await;
+    let result = connect_async(format!("ws://{}/nope", server.addr)).await;
+    assert!(result.is_err());
+}
