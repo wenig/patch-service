@@ -43,6 +43,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap()
                         .as_micros();
+                    tracing::info!("recording started");
                     let spec = build_spec(rate);
 
                     let (tx, rx) = mpsc::channel(64);
@@ -62,7 +63,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                     session = Some(tx);
                 }
                 Ok(Control::End) => {
-                    tracing::info!("received end control");
+                    tracing::info!("recording ended");
                     break;
                 }
                 Err(e) => tracing::error!("error deserializing control: {}", e),

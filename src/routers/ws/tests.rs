@@ -9,7 +9,9 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use tempfile::TempDir;
 use tokio::net::TcpStream;
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as WsMessage,
+};
 
 use crate::{Args, app};
 
@@ -53,7 +55,8 @@ impl TestServer {
             loop {
                 let files = self.wav_files();
                 if files.len() == count {
-                    let read: Option<Vec<_>> = files.iter().map(|p| read_finalized_wav(p)).collect();
+                    let read: Option<Vec<_>> =
+                        files.iter().map(|p| read_finalized_wav(p)).collect();
                     if let Some(wavs) = read {
                         return wavs;
                     }
@@ -91,7 +94,10 @@ fn read_finalized_wav(path: &Path) -> Option<(hound::WavSpec, Vec<i16>)> {
     if u64::from(reader.len()) * 2 != data_bytes {
         return None;
     }
-    let samples = reader.samples::<i16>().collect::<Result<Vec<_>, _>>().ok()?;
+    let samples = reader
+        .samples::<i16>()
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
     Some((spec, samples))
 }
 
@@ -105,7 +111,10 @@ async fn send_start(client: &mut Client, rate: u32) {
 }
 
 async fn send_end(client: &mut Client) {
-    client.send(WsMessage::text(r#"{"type":"end"}"#)).await.unwrap();
+    client
+        .send(WsMessage::text(r#"{"type":"end"}"#))
+        .await
+        .unwrap();
 }
 
 async fn send_pcm(client: &mut Client, samples: &[i16]) {
@@ -194,7 +203,12 @@ async fn invalid_control_messages_do_not_break_the_session() {
     let server = TestServer::start().await;
     let mut client = server.connect().await;
 
-    for bad in ["not json", r#"{"type":"pause"}"#, r#"{"type":"start"}"#, r#"{"rate":8000}"#] {
+    for bad in [
+        "not json",
+        r#"{"type":"pause"}"#,
+        r#"{"type":"start"}"#,
+        r#"{"rate":8000}"#,
+    ] {
         client.send(WsMessage::text(bad)).await.unwrap();
     }
     send_start(&mut client, 22_050).await;
@@ -243,7 +257,12 @@ async fn concurrent_clients_write_separate_files() {
     send_end(&mut a).await;
     send_end(&mut b).await;
 
-    let mut lens: Vec<_> = server.wait_for_wavs(2).await.into_iter().map(|(_, s)| s).collect();
+    let mut lens: Vec<_> = server
+        .wait_for_wavs(2)
+        .await
+        .into_iter()
+        .map(|(_, s)| s)
+        .collect();
     lens.sort();
     assert_eq!(lens, vec![vec![1, 1], vec![2, 2, 2]]);
 }
