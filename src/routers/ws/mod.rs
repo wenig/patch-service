@@ -24,7 +24,7 @@ pub fn router(state: AppState) -> Router {
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 enum Control {
-    Start { rate: u32 }, // format is assumed to be s16le mono
+    Start { rate: u32, rec: String }, // format is assumed to be s16le mono
     End,
 }
 
@@ -38,7 +38,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
     while let Some(Ok(msg)) = socket.recv().await {
         match msg {
             Message::Text(t) => match serde_json::from_str(&t) {
-                Ok(Control::Start { rate }) => {
+                Ok(Control::Start { rate, rec }) => {
                     let ts = SystemTime::now()
                         .duration_since(SystemTime::UNIX_EPOCH)
                         .unwrap()
@@ -54,7 +54,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                         if let Err(e) = wav_writer_actor(
                             rx,
                             spec,
-                            &PathBuf::from(format!("{out_dir}/{ts}.wav")),
+                            &PathBuf::from(format!("{out_dir}/{rec}_{ts}.wav")),
                         ) {
                             tracing::error!("error writing wav: {}", e)
                         }
@@ -64,7 +64,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
                 }
                 Ok(Control::End) => {
                     tracing::info!("recording ended");
-                    break;
+                    session = None; // closes the channel, so the writer finalizes the file
                 }
                 Err(e) => tracing::error!("error deserializing control: {}", e),
             },

@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
@@ -106,7 +106,11 @@ fn pcm(samples: &[i16]) -> Vec<u8> {
 }
 
 async fn send_start(client: &mut Client, rate: u32) {
-    let msg = format!(r#"{{"type":"start","rate":{rate}}}"#);
+    send_start_named(client, rate, "test").await;
+}
+
+async fn send_start_named(client: &mut Client, rate: u32, rec: &str) {
+    let msg = format!(r#"{{"type":"start","rate":{rate},"rec":"{rec}"}}"#);
     client.send(WsMessage::text(msg)).await.unwrap();
 }
 
@@ -119,20 +123,6 @@ async fn send_end(client: &mut Client) {
 
 async fn send_pcm(client: &mut Client, samples: &[i16]) {
     client.send(WsMessage::binary(pcm(samples))).await.unwrap();
-}
-
-/// Waits for the server to close the connection.
-async fn expect_server_close(client: &mut Client) {
-    let closed = tokio::time::timeout(TIMEOUT, async {
-        loop {
-            match client.next().await {
-                None | Some(Err(_)) | Some(Ok(WsMessage::Close(_))) => return,
-                Some(Ok(_)) => {}
-            }
-        }
-    })
-    .await;
-    assert!(closed.is_ok(), "server did not close the connection");
 }
 
 #[tokio::test]
@@ -207,6 +197,8 @@ async fn invalid_control_messages_do_not_break_the_session() {
         "not json",
         r#"{"type":"pause"}"#,
         r#"{"type":"start"}"#,
+        r#"{"type":"start","rate":8000}"#,
+        r#"{"type":"start","rec":"test"}"#,
         r#"{"rate":8000}"#,
     ] {
         client.send(WsMessage::text(bad)).await.unwrap();
@@ -221,14 +213,41 @@ async fn invalid_control_messages_do_not_break_the_session() {
 }
 
 #[tokio::test]
-async fn end_control_closes_the_connection() {
+async fn file_name_is_recording_name_and_timestamp() {
     let server = TestServer::start().await;
     let mut client = server.connect().await;
 
+    send_start_named(&mut client, 8_000, "kitchen").await;
+    send_pcm(&mut client, &[1]).await;
     send_end(&mut client).await;
+    server.wait_for_wavs(1).await;
 
-    expect_server_close(&mut client).await;
-    assert!(server.wav_files().is_empty(), "no recording was started");
+    let files = server.wav_files();
+    let stem = files[0].file_stem().unwrap().to_str().unwrap();
+    let ts = stem
+        .strip_prefix("kitchen_")
+        .expect("recording name prefix");
+    assert!(ts.parse::<u128>().is_ok(), "not a timestamp: {ts}");
+}
+
+/// `end` stops the recording but keeps the connection open for the next one.
+#[tokio::test]
+async fn one_connection_can_make_several_recordings() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start_named(&mut client, 8_000, "a").await;
+    send_pcm(&mut client, &[1, 2]).await;
+    send_end(&mut client).await;
+    send_pcm(&mut client, &[99]).await; // between recordings: must not be recorded
+    send_start_named(&mut client, 16_000, "b").await;
+    send_pcm(&mut client, &[3]).await;
+    send_end(&mut client).await;
+    client.close(None).await.unwrap();
+
+    let wavs = server.wait_for_wavs(2).await;
+    assert_eq!((wavs[0].0.sample_rate, &wavs[0].1), (8_000, &vec![1, 2]));
+    assert_eq!((wavs[1].0.sample_rate, &wavs[1].1), (16_000, &vec![3]));
 }
 
 #[tokio::test]
