@@ -1,7 +1,9 @@
+mod agg;
+
 use std::{sync::Arc, time::Duration};
 
 use anyhow::anyhow;
-use arrow_array::{Float64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow_array::{ArrayRef, RecordBatch, TimestampMicrosecondArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use parquet::{arrow::AsyncArrowWriter, basic::Compression, file::properties::WriterProperties};
 use tokio::{
@@ -11,7 +13,10 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at},
 };
 
-use crate::Args;
+use crate::{
+    Args,
+    controllers::timeseries::agg::{Agg, Window, first::First},
+};
 
 /// Rows buffered in memory before one Arrow batch is encoded to Parquet.
 const BATCH_ROWS: usize = 64 * 1024;
@@ -20,6 +25,7 @@ const FILE_ROWS: usize = 10_000_000;
 /// Write out whatever is buffered and close the file this often; the next batch opens a new one.
 /// Parquet files are only readable once closed, so this bounds what a crash can lose.
 const FLUSH_EVERY: Duration = Duration::from_secs(60);
+const WINDOW_DURATION: Duration = Duration::from_micros(500_000);
 
 pub struct Point {
     ts: i64,
@@ -45,10 +51,12 @@ pub struct TimeseriesWriter {
     rec_id: String,
     out_dir: String,
     schema: SchemaRef,
-    ts: Vec<i64>,
-    val: Vec<f64>,
+    window: Window,
+    ts: Vec<Vec<i64>>,
+    val: Vec<Vec<f64>>,
     file: Option<AsyncArrowWriter<File>>,
     file_rows: usize,
+    aggs: Vec<Box<dyn Agg>>,
 }
 
 impl TimeseriesWriter {
@@ -59,23 +67,19 @@ impl TimeseriesWriter {
                 e.to_string_lossy()
             )
         })?;
-        let schema = Arc::new(Schema::new(vec![
-            Field::new(
-                "ts",
-                DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
-                false,
-            ),
-            Field::new("value", DataType::Float64, false),
-        ]));
+        let aggs = Self::define_aggs();
+        let schema = Self::build_schema(&aggs);
 
         Ok(Self {
             rec_id,
             out_dir,
             schema,
+            window: Window::new(WINDOW_DURATION),
             ts: Vec::with_capacity(BATCH_ROWS),
             val: Vec::with_capacity(BATCH_ROWS),
             file: None,
             file_rows: 0,
+            aggs,
         })
     }
 
@@ -128,8 +132,10 @@ impl TimeseriesWriter {
                 msg = rx.recv() => match msg {
                     Some(Msg::Points(points)) => {
                         for p in points {
-                            self.ts.push(p.ts);
-                            self.val.push(p.value);
+                            if let Some((ts, val)) = self.window.push(p) {
+                                self.ts.push(ts);
+                                self.val.push(val);
+                            }
                             if self.ts.len() >= BATCH_ROWS {
                                 self.write_batch().await?;
                             }
@@ -155,13 +161,16 @@ impl TimeseriesWriter {
         let val = std::mem::replace(&mut self.val, Vec::with_capacity(BATCH_ROWS));
 
         let n = ts.len();
-        let batch = RecordBatch::try_new(
-            self.schema.clone(),
-            vec![
-                Arc::new(TimestampMicrosecondArray::from(ts).with_timezone("UTC")),
-                Arc::new(Float64Array::from(val)),
-            ],
-        )?;
+        let mut columns: Vec<ArrayRef> = vec![Arc::new(
+            TimestampMicrosecondArray::from(
+                ts.into_iter()
+                    .map(|t| *t.last().unwrap_or(&0_i64))
+                    .collect::<Vec<i64>>(),
+            )
+            .with_timezone("UTC"),
+        )];
+        columns.extend(self.aggs.iter().map(|a| a.array_ref(&val)));
+        let batch = RecordBatch::try_new(self.schema.clone(), columns)?;
 
         if self.file.is_none() {
             self.file = Some(
@@ -189,9 +198,27 @@ impl TimeseriesWriter {
     }
 
     async fn close(mut self) -> anyhow::Result<()> {
+        if let Some((ts, val)) = self.window.flush() {
+            self.ts.push(ts);
+            self.val.push(val);
+        }
         let written = self.write_batch().await;
         let closed = self.close_file().await;
         written.and(closed)
+    }
+
+    fn define_aggs() -> Vec<Box<dyn Agg>> {
+        vec![Box::new(First {})]
+    }
+
+    fn build_schema(aggs: &[Box<dyn Agg>]) -> SchemaRef {
+        let mut fields = vec![Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        )];
+        fields.extend(aggs.iter().map(|a| a.schema_field()));
+        Arc::new(Schema::new(fields))
     }
 }
 

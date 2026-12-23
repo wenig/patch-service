@@ -198,14 +198,27 @@ async fn records_timestamped_samples_into_parquet() {
     let mut client = server.connect().await;
 
     send_start(&mut client, 16_000).await;
-    send_pcm(&mut client, &[1, -2]).await;
-    send_pcm(&mut client, &[3, 4, 5]).await; // the clock carries on across frames
+    // At 16 kHz the 500 ms window hop is 8_000 samples, so these two frames roll three
+    // windows. Each emission becomes one parquet row holding the window's first ts and
+    // first sample: samples 0, 8_000 and 16_000.
+    send_pcm(
+        &mut client,
+        &(0..16_000).map(|i| i as i16).collect::<Vec<_>>(),
+    )
+    .await;
+    send_pcm(
+        &mut client,
+        &(16_000..=24_000).map(|i| i as i16).collect::<Vec<_>>(),
+    )
+    .await;
     send_end(&mut client).await;
 
     let (ts, val) = server.wait_for_parquet().await;
-    assert_eq!(val, [1.0, -2.0, 3.0, 4.0, 5.0]);
+    assert_eq!(val, [0.0, 8_000.0, 16_000.0]);
+    // ts holds each emission's last timestamp; sample times are floored to 62.5 us
+    // steps, so the last one is 1_500_000 - 999_937 = 500_063 past the first row.
     let offsets: Vec<_> = ts.iter().map(|t| t - ts[0]).collect();
-    assert_eq!(offsets, [0, 62, 125, 187, 250]); // 62.5 us apart, rounded down
+    assert_eq!(offsets, [0, 500_000, 500_063]);
 }
 
 #[tokio::test]
