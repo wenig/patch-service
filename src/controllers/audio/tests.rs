@@ -1,97 +1,91 @@
-use std::path::PathBuf;
-
-use tokio::sync::mpsc;
+use std::path::Path;
 
 use super::*;
 
-fn read_wav(path: &PathBuf) -> (WavSpec, Vec<i16>) {
-    let mut reader = hound::WavReader::open(path).expect("open wav");
+fn actor(out_dir: &Path, rate: u32) -> WavActor {
+    let args = Args {
+        addr: String::new(),
+        out_dir: out_dir.to_path_buf(),
+    };
+    WavActor::new("rec".into(), rate, &args).unwrap()
+}
+
+/// Runs an actor to completion on `batches` and reads back the one file it wrote.
+/// Uses `hound` so our own WAV writer is checked by an independent reader.
+async fn record(rate: u32, batches: Vec<Vec<i16>>) -> (hound::WavSpec, Vec<i16>) {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel(4);
+    let run = tokio::spawn(actor(dir.path(), rate).run(rx));
+    for batch in batches {
+        tx.send(Msg::Samples(batch.into())).await.ok().unwrap();
+    }
+    drop(tx); // closing the channel finalizes the file
+    run.await.unwrap().expect("actor succeeds");
+
+    read_recording(dir.path())
+}
+
+fn read_recording(out_dir: &Path) -> (hound::WavSpec, Vec<i16>) {
+    let files: Vec<_> = std::fs::read_dir(out_dir.join("rec"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let mut reader = hound::WavReader::open(&files[0]).expect("open wav");
     let spec = reader.spec();
-    let samples = reader
-        .samples::<i16>()
-        .collect::<Result<Vec<_>, _>>()
-        .expect("read samples");
+    let samples = reader.samples().collect::<Result<_, _>>().unwrap();
     (spec, samples)
 }
 
-#[test]
-fn build_spec_is_mono_s16le() {
-    let spec = build_spec(48_000);
+#[tokio::test]
+async fn writes_all_samples_in_order_as_mono_s16le() {
+    let (spec, samples) = record(16_000, vec![vec![0, 1, -1], vec![i16::MAX, i16::MIN]]).await;
+
     assert_eq!(spec.channels, 1);
-    assert_eq!(spec.sample_rate, 48_000);
+    assert_eq!(spec.sample_rate, 16_000);
     assert_eq!(spec.bits_per_sample, 16);
     assert_eq!(spec.sample_format, hound::SampleFormat::Int);
+    assert_eq!(samples, [0, 1, -1, i16::MAX, i16::MIN]);
 }
 
-#[test]
-fn build_spec_keeps_arbitrary_rate() {
-    assert_eq!(build_spec(8_000).sample_rate, 8_000);
-    assert_eq!(build_spec(44_100).sample_rate, 44_100);
-}
-
-#[test]
-fn samples_from_vec() {
-    let Samples(inner) = Samples::from(vec![1, -2, 3]);
-    assert_eq!(inner, vec![1, -2, 3]);
-}
-
-/// The writer runs on a blocking thread while an async task feeds it, as in the server.
 #[tokio::test]
-async fn actor_writes_all_samples_in_order() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("out.wav");
-    let (tx, rx) = mpsc::channel(4);
-
-    let actor_path = path.clone();
-    let actor =
-        tokio::task::spawn_blocking(move || wav_writer_actor(rx, build_spec(16_000), &actor_path));
-
-    tx.send(vec![0, 1, -1].into()).await.unwrap();
-    tx.send(vec![i16::MAX, i16::MIN].into()).await.unwrap();
-    drop(tx); // closing the channel finalizes the file
-
-    actor.await.unwrap().expect("actor succeeds");
-
-    let (spec, samples) = read_wav(&path);
-    assert_eq!(spec, build_spec(16_000));
-    assert_eq!(samples, vec![0, 1, -1, i16::MAX, i16::MIN]);
-}
-
-#[test]
-fn actor_with_no_samples_writes_empty_valid_wav() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("empty.wav");
-    let (tx, rx) = mpsc::channel(1);
-    drop(tx);
-
-    wav_writer_actor(rx, build_spec(8_000), &path).unwrap();
-
-    let (spec, samples) = read_wav(&path);
+async fn no_samples_writes_empty_valid_wav() {
+    let (spec, samples) = record(8_000, vec![]).await;
     assert_eq!(spec.sample_rate, 8_000);
     assert!(samples.is_empty());
 }
 
-#[test]
-fn actor_ignores_empty_batches() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("out.wav");
-    let (tx, rx) = mpsc::channel(4);
-    tx.blocking_send(Vec::new().into()).unwrap();
-    tx.blocking_send(vec![7].into()).unwrap();
-    drop(tx);
-
-    wav_writer_actor(rx, build_spec(8_000), &path).unwrap();
-
-    assert_eq!(read_wav(&path).1, vec![7]);
+#[tokio::test]
+async fn ignores_empty_batches() {
+    assert_eq!(record(8_000, vec![vec![], vec![7]]).await.1, [7]);
 }
 
-#[test]
-fn actor_errors_when_file_cannot_be_created() {
+/// Time is paused, so tokio skips ahead to the next timer whenever everything is idle.
+#[tokio::test(start_paused = true)]
+async fn is_readable_while_still_recording() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("missing-dir").join("out.wav");
+    let (tx, rx) = mpsc::channel(4);
+    let run = tokio::spawn(actor(dir.path(), 8_000).run(rx));
+
+    tx.send(Msg::Samples(vec![1, 2].into())).await.ok().unwrap();
+    tokio::time::sleep(FINALIZE_EVERY * 3 / 2).await;
+    assert_eq!(read_recording(dir.path()).1, [1, 2]);
+
+    tx.send(Msg::Samples(vec![3].into())).await.ok().unwrap();
+    tokio::time::sleep(FINALIZE_EVERY).await;
+    assert_eq!(read_recording(dir.path()).1, [1, 2, 3]);
+
+    tx.send(Msg::Samples(vec![4].into())).await.ok().unwrap();
+    drop(tx);
+    run.await.unwrap().unwrap();
+    assert_eq!(read_recording(dir.path()).1, [1, 2, 3, 4]);
+}
+
+#[tokio::test]
+async fn errors_when_file_cannot_be_created() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("rec"), "a file, not a directory").unwrap();
     let (_tx, rx) = mpsc::channel(1);
 
-    let result = wav_writer_actor(rx, build_spec(8_000), &path);
-
-    assert!(result.is_err());
+    assert!(actor(dir.path(), 8_000).run(rx).await.is_err());
 }

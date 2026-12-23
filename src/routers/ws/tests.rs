@@ -6,13 +6,19 @@ use std::{
     time::Duration,
 };
 
+use arrow_array::{
+    cast::AsArray,
+    types::{Float64Type, TimestampMicrosecondType},
+};
 use futures_util::SinkExt;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use tempfile::TempDir;
 use tokio::net::TcpStream;
 use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async, tungstenite::Message as WsMessage,
 };
 
+use super::SampleClock;
 use crate::{Args, app};
 
 type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -46,10 +52,25 @@ impl TestServer {
     }
 
     fn wav_files(&self) -> Vec<PathBuf> {
-        wav_files(self.out_dir.path())
+        recorded_files(self.out_dir.path(), "wav")
     }
 
-    /// Waits until `count` finalized wav files exist and returns their samples, sorted by file name.
+    /// Waits until one closed parquet file exists and returns its timestamps and values.
+    async fn wait_for_parquet(&self) -> (Vec<i64>, Vec<f64>) {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let files = recorded_files(self.out_dir.path(), "parquet");
+                if let Some(columns) = files.first().and_then(|p| read_closed_parquet(p)) {
+                    return columns;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("a closed parquet file")
+    }
+
+    /// Waits until `count` finalized wav files exist and returns their samples, sorted by path.
     async fn wait_for_wavs(&self, count: usize) -> Vec<(hound::WavSpec, Vec<i16>)> {
         tokio::time::timeout(TIMEOUT, async {
             loop {
@@ -75,11 +96,13 @@ impl TestServer {
     }
 }
 
-fn wav_files(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<_> = std::fs::read_dir(dir)
+/// Files are written to `<out_dir>/<rec>/<timestamp>.<extension>`.
+fn recorded_files(out_dir: &Path, extension: &str) -> Vec<PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(out_dir)
         .unwrap()
+        .flat_map(|rec| std::fs::read_dir(rec.unwrap().path()).unwrap())
         .map(|e| e.unwrap().path())
-        .filter(|p| p.extension().is_some_and(|e| e == "wav"))
+        .filter(|p| p.extension().is_some_and(|e| e == extension))
         .collect();
     files.sort();
     files
@@ -99,6 +122,24 @@ fn read_finalized_wav(path: &Path) -> Option<(hound::WavSpec, Vec<i16>)> {
         .collect::<Result<Vec<_>, _>>()
         .ok()?;
     Some((spec, samples))
+}
+
+/// Returns `None` while the writer has not written the footer yet.
+fn read_closed_parquet(path: &Path) -> Option<(Vec<i64>, Vec<f64>)> {
+    let file = std::fs::File::open(path).ok()?;
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file).ok()?;
+    let (mut ts, mut val) = (Vec::new(), Vec::new());
+    for batch in reader.build().unwrap() {
+        let batch = batch.unwrap();
+        ts.extend_from_slice(
+            batch
+                .column(0)
+                .as_primitive::<TimestampMicrosecondType>()
+                .values(),
+        );
+        val.extend_from_slice(batch.column(1).as_primitive::<Float64Type>().values());
+    }
+    Some((ts, val))
 }
 
 fn pcm(samples: &[i16]) -> Vec<u8> {
@@ -125,6 +166,15 @@ async fn send_pcm(client: &mut Client, samples: &[i16]) {
     client.send(WsMessage::binary(pcm(samples))).await.unwrap();
 }
 
+#[test]
+fn sample_clock_does_not_drift() {
+    let mut clock = SampleClock::new(1_000, 44_100);
+    let ts: Vec<i64> = (0..=44_100 * 60).map(|_| clock.tick()).collect();
+
+    assert_eq!(ts[..4], [1_000, 1_022, 1_045, 1_068]);
+    assert_eq!(ts[44_100 * 60], 1_000 + 60_000_000); // exactly one minute later
+}
+
 #[tokio::test]
 async fn records_start_data_end_into_wav() {
     let server = TestServer::start().await;
@@ -140,6 +190,22 @@ async fn records_start_data_end_into_wav() {
     assert_eq!(spec.channels, 1);
     assert_eq!(spec.bits_per_sample, 16);
     assert_eq!(samples, &[0, 1, -1, 1000, i16::MAX, i16::MIN]);
+}
+
+#[tokio::test]
+async fn records_timestamped_samples_into_parquet() {
+    let server = TestServer::start().await;
+    let mut client = server.connect().await;
+
+    send_start(&mut client, 16_000).await;
+    send_pcm(&mut client, &[1, -2]).await;
+    send_pcm(&mut client, &[3, 4, 5]).await; // the clock carries on across frames
+    send_end(&mut client).await;
+
+    let (ts, val) = server.wait_for_parquet().await;
+    assert_eq!(val, [1.0, -2.0, 3.0, 4.0, 5.0]);
+    let offsets: Vec<_> = ts.iter().map(|t| t - ts[0]).collect();
+    assert_eq!(offsets, [0, 62, 125, 187, 250]); // 62.5 us apart, rounded down
 }
 
 #[tokio::test]
@@ -198,6 +264,7 @@ async fn invalid_control_messages_do_not_break_the_session() {
         r#"{"type":"pause"}"#,
         r#"{"type":"start"}"#,
         r#"{"type":"start","rate":8000}"#,
+        r#"{"type":"start","rate":0,"rec":"test"}"#,
         r#"{"type":"start","rec":"test"}"#,
         r#"{"rate":8000}"#,
     ] {
@@ -213,7 +280,7 @@ async fn invalid_control_messages_do_not_break_the_session() {
 }
 
 #[tokio::test]
-async fn file_name_is_recording_name_and_timestamp() {
+async fn file_is_named_by_timestamp_in_recording_folder() {
     let server = TestServer::start().await;
     let mut client = server.connect().await;
 
@@ -223,10 +290,11 @@ async fn file_name_is_recording_name_and_timestamp() {
     server.wait_for_wavs(1).await;
 
     let files = server.wav_files();
-    let stem = files[0].file_stem().unwrap().to_str().unwrap();
-    let ts = stem
-        .strip_prefix("kitchen_")
-        .expect("recording name prefix");
+    assert_eq!(
+        files[0].parent().unwrap(),
+        server.out_dir.path().join("kitchen")
+    );
+    let ts = files[0].file_stem().unwrap().to_str().unwrap();
     assert!(ts.parse::<u128>().is_ok(), "not a timestamp: {ts}");
 }
 
