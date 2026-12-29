@@ -15,7 +15,18 @@ use tokio::{
 
 use crate::{
     Args,
-    controllers::timeseries::agg::{Agg, Window, first::First},
+    controllers::timeseries::agg::{
+        Agg,
+        Window,
+        band_high::BandHigh,
+        band_low::BandLow,
+        band_mid::BandMid,
+        band_very_high::BandVeryHigh,
+        envelope_peak::EnvelopePeak,
+        kurtosis::Kurtosis,
+        rms::RMS,
+        // shaft_1x::Shaft1X, shaft_2x::Shaft2X, shaft_3x::Shaft3X,
+    },
 };
 
 /// Rows buffered in memory before one Arrow batch is encoded to Parquet.
@@ -60,14 +71,14 @@ pub struct TimeseriesWriter {
 }
 
 impl TimeseriesWriter {
-    pub fn new(rec_id: String, args: &Args) -> anyhow::Result<Self> {
+    pub fn new(rec_id: String, rate: f64, args: &Args) -> anyhow::Result<Self> {
         let out_dir = args.out_dir.clone().into_string().map_err(|e| {
             anyhow!(
                 "couldn't convert out dir to string: {}",
                 e.to_string_lossy()
             )
         })?;
-        let aggs = Self::define_aggs();
+        let aggs = Self::define_aggs(rate);
         let schema = Self::build_schema(&aggs);
 
         Ok(Self {
@@ -207,8 +218,28 @@ impl TimeseriesWriter {
         written.and(closed)
     }
 
-    fn define_aggs() -> Vec<Box<dyn Agg>> {
-        vec![Box::new(First {})]
+    fn define_aggs(rate: f64) -> Vec<Box<dyn Agg>> {
+        vec![
+            Box::new(Kurtosis {}),
+            Box::new(RMS {}),
+            Box::new(EnvelopePeak { frequency: rate }),
+            Box::new(BandLow { frequency: rate }),
+            Box::new(BandMid { frequency: rate }),
+            Box::new(BandHigh { frequency: rate }),
+            Box::new(BandVeryHigh { frequency: rate }),
+            // Box::new(Shaft1X {
+            //     frequency: rate,
+            //     rpm,
+            // }),
+            // Box::new(Shaft2X {
+            //     frequency: rate,
+            //     rpm,
+            // }),
+            // Box::new(Shaft3X {
+            //     frequency: rate,
+            //     rpm,
+            // }),
+        ]
     }
 
     fn build_schema(aggs: &[Box<dyn Agg>]) -> SchemaRef {

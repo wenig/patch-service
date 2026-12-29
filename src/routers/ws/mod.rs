@@ -89,7 +89,8 @@ async fn handle_socket(mut socket: WebSocket, state: AppState) {
 
                     let (tx, rx) = mpsc::channel(64);
                     paq_sender = Some(tx);
-                    if let Err(e) = TimeseriesWriter::new(rec, &state.args).map(|act| act.start(rx))
+                    if let Err(e) = TimeseriesWriter::new(rec, rate as f64, &state.args)
+                        .map(|act| act.start(rx))
                     {
                         tracing::error!("could not start timeseries actor: {}", e);
                     }

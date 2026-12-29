@@ -1,4 +1,13 @@
-pub mod first;
+pub mod band_high;
+pub mod band_low;
+pub mod band_mid;
+pub mod band_very_high;
+pub mod envelope_peak;
+pub mod kurtosis;
+pub mod rms;
+pub mod shaft_1x;
+pub mod shaft_2x;
+pub mod shaft_3x;
 
 use std::time::Duration;
 

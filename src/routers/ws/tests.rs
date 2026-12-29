@@ -199,8 +199,9 @@ async fn records_timestamped_samples_into_parquet() {
 
     send_start(&mut client, 16_000).await;
     // At 16 kHz the 500 ms window hop is 8_000 samples, so these two frames roll three
-    // windows. Each emission becomes one parquet row holding the window's first ts and
-    // first sample: samples 0, 8_000 and 16_000.
+    // windows. Each emission becomes one parquet row: ts = the emission's last
+    // timestamp, then one column per agg (kurtosis first) computed over the emission's
+    // samples — the merged window pairs [0..16_000), [8_000..24_000), [16_000..=24_000).
     send_pcm(
         &mut client,
         &(0..16_000).map(|i| i as i16).collect::<Vec<_>>(),
@@ -214,7 +215,13 @@ async fn records_timestamped_samples_into_parquet() {
     send_end(&mut client).await;
 
     let (ts, val) = server.wait_for_parquet().await;
-    assert_eq!(val, [0.0, 8_000.0, 16_000.0]);
+    // Column 1 is the first agg (kurtosis), computed over each emission's samples.
+    let all: Vec<f64> = (0..=24_000i32).map(f64::from).collect();
+    let expected: Vec<f64> = [&all[0..16_000], &all[8_000..24_000], &all[16_000..=24_000]]
+        .into_iter()
+        .map(|w| vibrations::kurtosis_value(w).unwrap())
+        .collect();
+    assert_eq!(val, expected);
     // ts holds each emission's last timestamp; sample times are floored to 62.5 us
     // steps, so the last one is 1_500_000 - 999_937 = 500_063 past the first row.
     let offsets: Vec<_> = ts.iter().map(|t| t - ts[0]).collect();
